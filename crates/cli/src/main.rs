@@ -1,11 +1,12 @@
 use std::{env, error::Error, fs, process::ExitCode};
 
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
-use pull_sync_application::{self as application, MirrorProcesses, Started};
+use pull_sync_application::{self as application, MirrorProcesses, Started, Updater};
 use pull_sync_domain::{Mirror, MirrorPath, Remote};
-use pull_sync_infrastructure::{LOOP_COMMAND, OsProcesses, Rsync};
+use pull_sync_infrastructure::{GitHubUpdater, LOOP_COMMAND, OsProcesses, Rsync};
 
 const LOG: &str = ".local/state/pull-sync/pull-sync.log";
+const CONFIG: &str = ".config/pull-sync/config.toml";
 
 /// Mirror a directory below ~ from a remote machine every 5 seconds.
 ///
@@ -47,6 +48,10 @@ Examples:
   pull-sync -s ~/repos/app           stop mirroring ~/repos/app
   pull-sync help                     show this help
 
+Config (~/.config/pull-sync/config.toml):
+  auto-update = true                 running mirrors install new releases with gh, checking
+                                     hourly, and continue as them (default: false)
+
 Mirrors do not survive a reboot. Their errors go to ~/.local/state/pull-sync/pull-sync.log.";
 
 fn main() -> ExitCode {
@@ -61,8 +66,10 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let syncer = Rsync {
         home: home.clone().into(),
     };
+    let updater = GitHubUpdater::new(syncer.home.join(CONFIG))?;
     if let Some(Internal::Loop { remote, path }) = cli.command {
-        application::run(&syncer, &Mirror { remote, path });
+        let current = env!("CARGO_PKG_VERSION").parse()?;
+        application::run(&syncer, &updater, current, &Mirror { remote, path });
     }
     let processes = OsProcesses {
         home: home.clone().into(),
@@ -91,6 +98,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         .unwrap_or_else(|| usage("set --remote or PULL_SYNC_REMOTE to the SSH destination"))
         .parse()
         .unwrap_or_else(|error| usage(error));
+    // A mistake in the config should fail here, not in a log.
+    updater.enabled()?;
     let mirror = Mirror { remote, path };
     match application::start(&syncer, &processes, &mirror)? {
         Started::New(pid) => println!("started: {} (PID {pid}, log ~/{LOG})", mirror.path),

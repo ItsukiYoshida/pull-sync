@@ -12,8 +12,9 @@ use pull_sync_domain::Mirror;
 use rustix::process::{Pid, Signal, geteuid, kill_process_group};
 
 /// Hidden subcommand, followed by the remote and the path, that a background process runs.
+/// An update restarts a mirror with the arguments of the old version, so they must stay valid.
 pub const LOOP_COMMAND: &str = "__mirror-loop";
-const NAME: &str = "pull-sync";
+pub(crate) const NAME: &str = "pull-sync";
 
 /// Finds mirrors by their command line, not a pidfile: a stale pidfile could make stop kill an
 /// unrelated process.

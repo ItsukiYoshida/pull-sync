@@ -1,4 +1,4 @@
-//! Runs the real binary and the real rsync; only ssh is replaced, by a local shell.
+//! Runs the real binary and the real rsync; only ssh, by a local shell, and gh are replaced.
 
 use std::{
     fs,
@@ -12,6 +12,21 @@ use std::{
 const SSH: &str = r#"#!/bin/sh
 while [ "$1" != rsync ]; do shift; done
 cd "$FAKE_REMOTE_HOME" && exec sh -c "$*"
+"#;
+
+const GH: &str = r#"#!/bin/sh
+if [ "$1" = api ]; then echo v9.9.9; exit; fi
+while [ $# -gt 0 ]; do
+  case $1 in --pattern) archive=$2 ;; --dir) dir=$2 ;; esac
+  shift
+done
+tar -czf "$dir/$archive" -C "$HOME/release" pull-sync
+"#;
+
+/// Stands in for a newer version: records how it was started.
+const NEW_RELEASE: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo pull-sync 9.9.9; exit; fi
+echo "$$ $*" > "$HOME/new-release.tmp" && mv "$HOME/new-release.tmp" "$HOME/new-release"
 "#;
 
 struct Machines {
@@ -28,11 +43,26 @@ impl Machines {
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("local")).unwrap();
         fs::create_dir_all(root.join("remote").join(&path).join("node_modules")).unwrap();
-        fs::write(root.join("bin/ssh"), SSH).unwrap();
-        fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+        // A link, so that an update replaces this name and not the binary under test.
+        fs::hard_link(env!("CARGO_BIN_EXE_pull-sync"), root.join("bin/pull-sync")).unwrap();
         let machines = Self { root, path };
+        machines.script("bin/ssh", SSH);
+        machines.script("bin/gh", GH);
         fs::write(machines.remote("node_modules/x"), "").unwrap();
         machines
+    }
+
+    fn script(&self, file: &str, text: &str) {
+        let file = self.root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn config(&self, text: &str) {
+        let dir = self.root.join("local/.config/pull-sync");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), text).unwrap();
     }
 
     fn local(&self, file: &str) -> PathBuf {
@@ -45,7 +75,7 @@ impl Machines {
 
     fn run(&self, args: &[&str]) -> Output {
         let path = std::env::var("PATH").unwrap();
-        Command::new(env!("CARGO_BIN_EXE_pull-sync"))
+        Command::new(self.root.join("bin/pull-sync"))
             .args(args)
             .current_dir(self.root.join("local"))
             .env("HOME", self.root.join("local"))
@@ -113,6 +143,34 @@ fn mirrors_until_stopped() {
 fn a_missing_remote_directory_starts_nothing() {
     let machines = Machines::new("missing");
     fs::remove_dir_all(machines.remote("")).unwrap();
+
+    let output = machines.run(&["-r", "me@host", &machines.path]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!machines.listed());
+}
+
+#[test]
+fn a_running_mirror_continues_as_the_new_release() {
+    let machines = Machines::new("update");
+    machines.script("local/release/pull-sync", NEW_RELEASE);
+    machines.config("auto-update = true");
+
+    let started = machines.run(&["-r", "me@host", &machines.path]);
+    assert!(started.status.success(), "{started:?}");
+    let marker = machines.root.join("local/new-release");
+    eventually("update", || marker.exists());
+
+    let marker = fs::read_to_string(marker).unwrap();
+    let (pid, args) = marker.trim().split_once(' ').unwrap();
+    assert!(stdout(&started).contains(&format!("(PID {pid},")));
+    assert_eq!(args, format!("__mirror-loop me@host {}", machines.path));
+    assert_eq!(stdout(&machines.run(&["--version"])), "pull-sync 9.9.9\n");
+}
+
+#[test]
+fn a_mistake_in_the_config_starts_nothing() {
+    let machines = Machines::new("config");
+    machines.config("auto_update = true");
 
     let output = machines.run(&["-r", "me@host", &machines.path]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");

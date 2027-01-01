@@ -1,10 +1,14 @@
 //! Use cases, and the ports they need from the outside world.
 
-use std::{io, thread, time::Duration};
+use std::{
+    io, thread,
+    time::{Duration, Instant},
+};
 
-use pull_sync_domain::{Mirror, MirrorPath};
+use pull_sync_domain::{Mirror, MirrorPath, Version};
 
 const INTERVAL: Duration = Duration::from_secs(5);
+const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub trait Syncer {
     /// Copies the remote directory over the local one once.
@@ -16,6 +20,14 @@ pub trait MirrorProcesses {
     /// Starts a background process that runs [`run`] and outlives this one.
     fn spawn(&self, mirror: &Mirror) -> io::Result<u32>;
     fn stop(&self, pid: u32) -> io::Result<()>;
+}
+
+pub trait Updater {
+    /// Whether the user wants automatic updates.
+    fn enabled(&self) -> io::Result<bool>;
+    fn latest(&self) -> io::Result<Version>;
+    /// Installs `version` and continues this process as it. Returns only on failure.
+    fn switch_to(&self, version: Version) -> io::Error;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,14 +64,33 @@ pub fn stop(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<b
     Ok(!running.is_empty())
 }
 
-/// Syncs until the process is stopped. Failures are temporary: the next pass retries.
-pub fn run(syncer: &impl Syncer, mirror: &Mirror) -> ! {
+/// Syncs until the process is stopped, or replaced by a newer version of itself. Failures are
+/// temporary: a later pass retries.
+pub fn run(syncer: &impl Syncer, updater: &impl Updater, current: Version, mirror: &Mirror) -> ! {
+    let mut updated: Option<Instant> = None;
     loop {
         thread::sleep(INTERVAL);
+        // Between passes, never beside one: the switch would orphan a running rsync.
+        if updated.is_none_or(|at| at.elapsed() >= UPDATE_INTERVAL) {
+            if let Err(error) = update(updater, current) {
+                eprintln!("update: {error}");
+            }
+            updated = Some(Instant::now());
+        }
         if let Err(error) = syncer.sync(mirror) {
             eprintln!("{}: {error}", mirror.path);
         }
     }
+}
+
+fn update(updater: &impl Updater, current: Version) -> io::Result<()> {
+    if updater.enabled()? {
+        let latest = updater.latest()?;
+        if latest > current {
+            return Err(updater.switch_to(latest));
+        }
+    }
+    Ok(())
 }
 
 fn find(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<Vec<Running>> {
@@ -104,6 +135,37 @@ mod tests {
         fn stop(&self, pid: u32) -> io::Result<()> {
             self.running.borrow_mut().retain(|r| r.pid != pid);
             Ok(())
+        }
+    }
+
+    struct Releases {
+        enabled: bool,
+        latest: &'static str,
+    }
+
+    impl Updater for Releases {
+        fn enabled(&self) -> io::Result<bool> {
+            Ok(self.enabled)
+        }
+        fn latest(&self) -> io::Result<Version> {
+            assert!(self.enabled, "looked for a release although disabled");
+            Ok(self.latest.parse().unwrap())
+        }
+        fn switch_to(&self, version: Version) -> io::Error {
+            io::Error::other(format!("switched to {version}"))
+        }
+    }
+
+    #[test]
+    fn only_a_newer_release_is_installed_and_only_when_enabled() {
+        for (enabled, latest, switches) in [
+            (true, "0.2.1", true),
+            (true, "0.2.0", false),
+            (true, "0.1.9", false),
+            (false, "0.2.1", false),
+        ] {
+            let result = update(&Releases { enabled, latest }, "0.2.0".parse().unwrap());
+            assert_eq!(result.is_err(), switches, "{enabled} {latest}");
         }
     }
 

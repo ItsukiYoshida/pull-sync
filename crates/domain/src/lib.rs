@@ -16,10 +16,15 @@ pub struct Mirror {
     pub path: MirrorPath,
 }
 
+/// A release, as major, minor and patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(u64, u64, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {
     Path,
     Remote,
+    Version,
 }
 
 impl MirrorPath {
@@ -93,6 +98,26 @@ impl FromStr for Remote {
     }
 }
 
+impl FromStr for Version {
+    type Err = Invalid;
+
+    fn from_str(version: &str) -> Result<Self, Invalid> {
+        let mut parts = version.split('.').map(|part| part.parse().ok());
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) => {
+                Ok(Self(major, minor, patch))
+            }
+            _ => Err(Invalid::Version),
+        }
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
 impl fmt::Display for MirrorPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "~/{}", self.0)
@@ -110,6 +135,7 @@ impl fmt::Display for Invalid {
         f.write_str(match self {
             Self::Path => "PATH must be below the home directory",
             Self::Remote => "the remote must be an SSH destination such as user@host",
+            Self::Version => "a version must look like 1.2.3",
         })
     }
 }
@@ -159,6 +185,16 @@ mod tests {
         }
         for bad in ["", "-oProxyCommand=x", "host:dir", "a b", "./dir"] {
             assert!(bad.parse::<Remote>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn versions_are_ordered_by_number() {
+        let version = |version: &str| version.parse::<Version>();
+        assert!(version("0.10.0").unwrap() > version("0.9.9").unwrap());
+        assert!(version("1.0.0").unwrap() > version("0.10.1").unwrap());
+        for bad in ["", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.3-rc1"] {
+            assert_eq!(version(bad), Err(Invalid::Version), "{bad:?}");
         }
     }
 
