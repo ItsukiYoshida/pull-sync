@@ -1,6 +1,22 @@
-[package]
-name = "main"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
 
-[dependencies]
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/ItsukiYoshida/pull-sync"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+pull-sync-application = { path = "crates/application" }
+pull-sync-domain = { path = "crates/domain" }
+pull-sync-infrastructure = { path = "crates/infrastructure" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
