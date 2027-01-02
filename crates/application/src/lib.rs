@@ -9,6 +9,7 @@ use pull_sync_domain::{Mirror, MirrorPath, Version};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait Syncer {
     /// Copies the remote directory over the local one once.
@@ -16,9 +17,14 @@ pub trait Syncer {
 }
 
 pub trait MirrorProcesses {
+    /// The exclusive right to write to a path, released when its last owner exits or drops it.
+    type Claim;
+
+    /// Returns `None` while another process holds the claim.
+    fn claim(&self, path: &MirrorPath) -> io::Result<Option<Self::Claim>>;
     fn list(&self) -> io::Result<Vec<Running>>;
-    /// Starts a background process that runs [`run`] and outlives this one.
-    fn spawn(&self, mirror: &Mirror) -> io::Result<u32>;
+    /// Starts a background process that runs [`run`], outlives this one and owns `claim`.
+    fn spawn(&self, mirror: &Mirror, claim: Self::Claim) -> io::Result<u32>;
     fn stop(&self, pid: u32) -> io::Result<()>;
 }
 
@@ -47,21 +53,40 @@ pub fn start(
     processes: &impl MirrorProcesses,
     mirror: &Mirror,
 ) -> io::Result<Started> {
+    // Before looking for a running mirror: one that starts in between is then either found or
+    // still holds the claim.
+    let claim = processes.claim(&mirror.path)?;
     if let Some(running) = find(processes, &mirror.path)?.into_iter().next() {
         return Ok(Started::Already(running));
     }
+    let Some(claim) = claim else {
+        return Err(io::Error::other(format!(
+            "another pull-sync is starting or stopping {}",
+            mirror.path
+        )));
+    };
     // First pass in the foreground, so a wrong path or dead connection fails here, not in a log.
     syncer.sync(mirror)?;
-    processes.spawn(mirror).map(Started::New)
+    processes.spawn(mirror, claim).map(Started::New)
 }
 
-/// Returns whether a mirror of `path` was running.
+/// Returns whether a mirror of `path` was running. Once it returns, nothing writes to `path`.
 pub fn stop(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<bool> {
     let running = find(processes, path)?;
     for Running { pid, .. } in &running {
         processes.stop(*pid)?;
     }
-    Ok(!running.is_empty())
+    if running.is_empty() {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while processes.claim(path)?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!("still stopping: {path}")));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(true)
 }
 
 /// Syncs until the process is stopped, or replaced by a newer version of itself. Failures are
@@ -106,6 +131,7 @@ mod tests {
 
     struct Fake {
         reachable: bool,
+        claimed: bool,
         running: RefCell<Vec<Running>>,
     }
 
@@ -120,10 +146,15 @@ mod tests {
     }
 
     impl MirrorProcesses for Fake {
+        type Claim = ();
+
+        fn claim(&self, _: &MirrorPath) -> io::Result<Option<()>> {
+            Ok((!self.claimed).then_some(()))
+        }
         fn list(&self) -> io::Result<Vec<Running>> {
             Ok(self.running.borrow().clone())
         }
-        fn spawn(&self, mirror: &Mirror) -> io::Result<u32> {
+        fn spawn(&self, mirror: &Mirror, (): ()) -> io::Result<u32> {
             let mut running = self.running.borrow_mut();
             let pid = running.len() as u32 + 1;
             running.push(Running {
@@ -172,6 +203,7 @@ mod tests {
     fn fake(reachable: bool) -> Fake {
         Fake {
             reachable,
+            claimed: false,
             running: RefCell::default(),
         }
     }
@@ -201,6 +233,18 @@ mod tests {
     fn nothing_is_left_running_when_the_first_pass_fails() {
         let fake = fake(false);
         assert!(start(&fake, &fake, &mirror("a")).is_err());
+        assert!(fake.running.borrow().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_written_while_another_process_holds_the_path() {
+        // Unreachable, so a sync attempt would show as its error.
+        let fake = Fake {
+            claimed: true,
+            ..fake(false)
+        };
+        let error = start(&fake, &fake, &mirror("a")).unwrap_err();
+        assert!(error.to_string().starts_with("another pull-sync"));
         assert!(fake.running.borrow().is_empty());
     }
 

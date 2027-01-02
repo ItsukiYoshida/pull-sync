@@ -13,6 +13,6 @@ workspace = true
 [dependencies]
 pull-sync-application.workspace = true
 pull-sync-domain.workspace = true
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

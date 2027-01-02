@@ -6,6 +6,7 @@ use pull_sync_domain::{Mirror, MirrorPath, Remote};
 use pull_sync_infrastructure::{GitHubUpdater, LOOP_COMMAND, OsProcesses, Rsync};
 
 const LOG: &str = ".local/state/pull-sync/pull-sync.log";
+const CLAIMS: &str = ".local/state/pull-sync/claims";
 const CONFIG: &str = ".config/pull-sync/config.toml";
 
 /// Mirror a directory below ~ from a remote machine every 5 seconds.
@@ -74,6 +75,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let processes = OsProcesses {
         home: home.clone().into(),
         log: syncer.home.join(LOG),
+        claims: syncer.home.join(CLAIMS),
     };
 
     let Some(path) = cli.path else {

@@ -11,6 +11,8 @@ use std::{
 
 const SSH: &str = r#"#!/bin/sh
 while [ "$1" != rsync ]; do shift; done
+echo pass >> "$FAKE_REMOTE_HOME/passes"
+while [ -e "$FAKE_REMOTE_HOME/hold" ]; do sleep 0.1; done
 cd "$FAKE_REMOTE_HOME" && exec sh -c "$*"
 "#;
 
@@ -23,10 +25,11 @@ done
 tar -czf "$dir/$archive" -C "$HOME/release" pull-sync
 "#;
 
-/// Stands in for a newer version: records how it was started.
+/// Stands in for a newer version: records how it was started, and keeps running.
 const NEW_RELEASE: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo pull-sync 9.9.9; exit; fi
 echo "$$ $*" > "$HOME/new-release.tmp" && mv "$HOME/new-release.tmp" "$HOME/new-release"
+exec sleep 30
 "#;
 
 struct Machines {
@@ -74,17 +77,27 @@ impl Machines {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.command(&self.root.join("bin/pull-sync"), args)
+            .output()
+            .unwrap()
+    }
+
+    fn command(&self, exe: &Path, args: &[&str]) -> Command {
         let path = std::env::var("PATH").unwrap();
-        Command::new(self.root.join("bin/pull-sync"))
+        let mut command = Command::new(exe);
+        command
             .args(args)
             .current_dir(self.root.join("local"))
             .env("HOME", self.root.join("local"))
             .env("PATH", format!("{}/bin:{path}", self.root.display()))
             .env("FAKE_REMOTE_HOME", self.root.join("remote"))
             .env_remove("PWD")
-            .env_remove("PULL_SYNC_REMOTE")
-            .output()
-            .unwrap()
+            .env_remove("PULL_SYNC_REMOTE");
+        command
+    }
+
+    fn passes(&self) -> usize {
+        fs::read_to_string(self.root.join("remote/passes")).map_or(0, |text| text.lines().count())
     }
 
     fn listed(&self) -> bool {
@@ -94,7 +107,9 @@ impl Machines {
 
 impl Drop for Machines {
     fn drop(&mut self) {
-        self.run(&["-s", &self.path]);
+        // Not bin/pull-sync, which an update may have replaced.
+        let exe = Path::new(env!("CARGO_BIN_EXE_pull-sync"));
+        let _ = self.command(exe, &["-s", &self.path]).output();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -134,9 +149,45 @@ fn mirrors_until_stopped() {
     assert!(machines.local("mine").exists());
 
     assert!(machines.run(&["-s", &machines.path]).status.success());
-    eventually("stop", || !machines.listed());
+    assert!(!machines.listed());
     let stopped = machines.run(&["-s", &machines.path]);
     assert_eq!(stopped.status.code(), Some(1));
+    let restarted = machines.run(&["-r", "me@host", &machines.path]);
+    assert!(stdout(&restarted).starts_with("started: "), "{restarted:?}");
+}
+
+#[test]
+fn concurrent_starts_of_a_path_have_one_writer() {
+    let machines = Machines::new("race");
+    let hold = machines.root.join("remote/hold");
+    fs::write(&hold, "").unwrap();
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| machines.run(&["-r", "me@host", &machines.path]));
+        eventually("first pass", || machines.passes() == 1);
+        let second = machines
+            .command(
+                &machines.root.join("bin/pull-sync"),
+                &["-r", "other", &machines.path],
+            )
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Released on a timer, so that a second writer fails the test instead of hanging it.
+        thread::sleep(Duration::from_secs(1));
+        let passes = machines.passes();
+        fs::remove_file(&hold).unwrap();
+
+        let second = second.wait_with_output().unwrap();
+        assert_eq!(passes, 1);
+        assert_eq!(second.status.code(), Some(1), "{second:?}");
+        assert!(first.join().unwrap().status.success());
+    });
+    let list = stdout(&machines.run(&[]));
+    let mirrors = list.matches(&format!("  ~/{}  ", machines.path)).count();
+    assert_eq!(mirrors, 1, "{list}");
+    assert!(machines.listed());
 }
 
 #[test]
@@ -165,6 +216,15 @@ fn a_running_mirror_continues_as_the_new_release() {
     assert!(stdout(&started).contains(&format!("(PID {pid},")));
     assert_eq!(args, format!("__mirror-loop me@host {}", machines.path));
     assert_eq!(stdout(&machines.run(&["--version"])), "pull-sync 9.9.9\n");
+
+    // The stand-in is not listed as a mirror, so only the claim it inherited prevents a second.
+    let exe = Path::new(env!("CARGO_BIN_EXE_pull-sync"));
+    let again = machines
+        .command(exe, &["-r", "me@host", &machines.path])
+        .output()
+        .unwrap();
+    Command::new("kill").arg(pid).status().unwrap();
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
 }
 
 #[test]
