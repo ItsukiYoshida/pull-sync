@@ -1,0 +1,92 @@
+name: Prepare Production Release
+
+# Opens a PR setting Cargo.toml's version against the branch this runs on (main, or a hotfix/**
+# branch cut from a release tag); merging it publishes the packages (Release).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version such as 1.2.3; blank bumps the latest release (minor if a feat commit followed it on main, else patch)
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: prepare-production-release
+  cancel-in-progress: false
+
+jobs:
+  pull-request:
+    name: Open release PR
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      actions: write # Starts CI on the release branch: pushes with this token trigger no workflows.
+      contents: write # Pushes the release branch.
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve version
+        id: version
+        env:
+          REQUESTED: ${{ inputs.version }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          released() { git rev-parse -q --verify "refs/tags/v$1" >/dev/null; }
+          pattern='v[0-9]*.[0-9]*.[0-9]*'
+          # The latest release this branch contains; on a hotfix branch that is the one it fixes.
+          latest=$(git describe --tags --abbrev=0 --match "$pattern" 2>/dev/null || git tag -l "$pattern" --sort=v:refname | tail -n1)
+          if [ -n "$REQUESTED" ]; then
+            version=${REQUESTED#v}
+          else
+            IFS=. read -r major minor patch <<<"${latest#v}"
+            if [ "$BASE" = main ] && git log --format=%s "${latest:+$latest..}HEAD" | grep -E '^feat(\(.+\))?!?:' >/dev/null; then
+              version="${major:-0}.$((minor + 1)).0"
+            else
+              version="${major:-0}.${minor:-0}.$((patch + 1))"
+            fi
+            while released "$version"; do
+              IFS=. read -r major minor patch <<<"$version"
+              version="$major.$minor.$((patch + 1))"
+            done
+          fi
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Not a version: $version"
+            exit 1
+          fi
+          if released "$version"; then
+            echo "::error::v$version is already released"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$version" "${latest#v}" | sort -V | tail -n1)" != "$version" ]; then
+            echo "::error::v$version is older than $latest"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "v$version (previous release: ${latest:-none})" >> "$GITHUB_STEP_SUMMARY"
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          branch="release/$BASE/v$VERSION"
+          sed -i "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "chore(release): v$VERSION"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          gh workflow run ci.yml --ref "$branch"
+          pr_url=$(gh pr list --state open --base "$BASE" --head "$branch" --json url --jq '.[0].url // empty')
+          if [ -n "$pr_url" ]; then
+            echo "$pr_url" >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create --base "$BASE" --head "$branch" --title "chore(release): v$VERSION" \
+              --body "Merging this publishes \`$BASE\` as v$VERSION." >> "$GITHUB_STEP_SUMMARY"
+          fi
