@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{self, Command, Output},
     thread,
@@ -10,10 +10,14 @@ use std::{
 };
 
 const SSH: &str = r#"#!/bin/sh
-while [ "$1" != rsync ]; do shift; done
+home=$FAKE_REMOTE_HOME
+while [ "$1" != rsync ]; do
+  case $1 in inner | *@inner) home=$FAKE_REMOTE_HOME/inner-host ;; esac
+  shift
+done
 echo pass >> "$FAKE_REMOTE_HOME/passes"
 while [ -e "$FAKE_REMOTE_HOME/hold" ]; do sleep 0.1; done
-cd "$FAKE_REMOTE_HOME" && exec sh -c "$*"
+cd "$home" && exec sh -c "$*"
 "#;
 
 const GH: &str = r#"#!/bin/sh
@@ -91,9 +95,19 @@ impl Machines {
             .env("HOME", self.root.join("local"))
             .env("PATH", format!("{}/bin:{path}", self.root.display()))
             .env("FAKE_REMOTE_HOME", self.root.join("remote"))
-            .env_remove("PWD")
             .env_remove("PULL_SYNC_REMOTE");
         command
+    }
+
+    /// Creates `dir` inside of the mirrored one on both remotes, with a file that tells them apart.
+    fn nested(&self, dir: &str) -> String {
+        let path = format!("{}/{dir}", self.path);
+        for (home, text) in [("remote", "outer"), ("remote/inner-host", "from inner")] {
+            let dir = self.root.join(home).join(&path);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("f"), text).unwrap();
+        }
+        path
     }
 
     fn passes(&self) -> usize {
@@ -191,6 +205,79 @@ fn concurrent_starts_of_a_path_have_one_writer() {
 }
 
 #[test]
+fn a_nested_mirror_is_left_out_of_the_one_around_it() {
+    let machines = Machines::new("nested");
+    // As a pattern instead of a literal name it would match the sibling, too.
+    // The remote shell must not take it for anything but a name either.
+    let nested = machines.nested("x/b [1]*'$x");
+    fs::create_dir_all(machines.remote("x/b 1'$x")).unwrap();
+    let inner = machines.local("x/b [1]*'$x/f");
+    let read = |file: &Path| fs::read_to_string(file).unwrap_or_default();
+
+    let outer = machines.run(&["-r", "me@host", &machines.path]);
+    assert!(outer.status.success(), "{outer:?}");
+    assert_eq!(read(&inner), "outer");
+    let started = machines.run(&["-r", "me@inner", &nested]);
+    assert!(started.status.success(), "{started:?}");
+    assert_eq!(read(&inner), "from inner");
+
+    for text in ["1", "22"] {
+        fs::write(machines.remote("x/b 1'$x/f"), text).unwrap();
+        eventually("outer pass", || {
+            assert_eq!(read(&inner), "from inner");
+            read(&machines.local("x/b 1'$x/f")) == text
+        });
+    }
+    assert!(machines.run(&["-s", &nested]).status.success());
+    eventually("the outer mirror takes over", || read(&inner) == "outer");
+}
+
+#[test]
+fn a_nested_start_waits_for_the_pass_around_it() {
+    let machines = Machines::new("barrier");
+    let nested = machines.nested("b");
+    let hold = machines.root.join("remote/hold");
+    fs::write(&hold, "").unwrap();
+
+    thread::scope(|scope| {
+        let outer = scope.spawn(|| machines.run(&["-r", "me@host", &machines.path]));
+        eventually("outer pass", || machines.passes() == 1);
+        let inner = scope.spawn(|| machines.run(&["-r", "me@inner", &nested]));
+        // Released on a timer, so that a start that does not wait fails instead of hanging.
+        thread::sleep(Duration::from_secs(1));
+        let passes = machines.passes();
+        fs::remove_file(&hold).unwrap();
+
+        assert!(outer.join().unwrap().status.success());
+        let inner = inner.join().unwrap();
+        assert!(inner.status.success(), "{inner:?}");
+        assert_eq!(passes, 1);
+    });
+    let text = fs::read_to_string(machines.local("b/f")).unwrap();
+    machines.run(&["-s", &nested]);
+    assert_eq!(text, "from inner");
+}
+
+#[test]
+fn a_link_stands_for_the_directory_it_points_to() {
+    let machines = Machines::new("link");
+    fs::create_dir_all(machines.local("")).unwrap();
+    symlink(&machines.path, machines.root.join("local/link")).unwrap();
+    symlink("/tmp", machines.root.join("local/outside")).unwrap();
+
+    let started = machines.run(&["-r", "me@host", "link"]);
+    assert!(started.status.success(), "{started:?}");
+    assert!(machines.listed());
+    let again = machines.run(&["-r", "me@host", &machines.path]);
+    assert!(stdout(&again).starts_with("already running: "), "{again:?}");
+    assert!(machines.run(&["-s", "link"]).status.success());
+    assert!(!machines.listed());
+
+    let outside = machines.run(&["-r", "me@host", "outside/x"]);
+    assert_eq!(outside.status.code(), Some(2), "{outside:?}");
+}
+
+#[test]
 fn a_missing_remote_directory_starts_nothing() {
     let machines = Machines::new("missing");
     fs::remove_dir_all(machines.remote("")).unwrap();
@@ -245,6 +332,7 @@ fn bad_usage_exits_with_2() {
         &["-r", "me@host", "/tmp"],
         &["-r", "-oProxyCommand=x", "a"],
         &["a"],
+        &["-r", "me@host", ""],
         &["-s"],
     ] {
         assert_eq!(machines.run(args).status.code(), Some(2), "{args:?}");

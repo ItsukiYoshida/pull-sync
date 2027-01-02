@@ -28,17 +28,12 @@ pub enum Invalid {
 }
 
 impl MirrorPath {
-    /// Resolves `input`, absolute or relative to `cwd`, without following symlinks.
-    pub fn resolve(home: &str, cwd: &str, input: &str) -> Result<Self, Invalid> {
-        if input.is_empty() || input.contains(char::is_control) {
+    /// Takes the absolute path `dir`. Symlinks are the caller's to resolve, in both paths.
+    pub fn new(home: &str, dir: &str) -> Result<Self, Invalid> {
+        if !dir.starts_with('/') || dir.contains(char::is_control) {
             return Err(Invalid::Path);
         }
-        let absolute = if input.starts_with('/') {
-            input
-        } else {
-            &format!("{cwd}/{input}")
-        };
-        let dir = normalize(absolute);
+        let dir = normalize(dir);
         // Never the home directory itself: that would overwrite local dotfiles and SSH keys.
         match dir.strip_prefix(normalize(home).as_slice()) {
             Some(rel) if !rel.is_empty() => Ok(Self(rel.join("/"))),
@@ -49,6 +44,23 @@ impl MirrorPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The directory `name` directly inside this one.
+    pub fn child(&self, name: &str) -> Option<Self> {
+        format!("{}/{name}", self.0).parse().ok()
+    }
+
+    /// The directories this one is inside of, from the innermost.
+    pub fn ancestors(&self) -> impl Iterator<Item = Self> {
+        self.0
+            .rmatch_indices('/')
+            .map(|(end, _)| Self(self.0[..end].to_owned()))
+    }
+
+    /// This path as seen from `ancestor`, if it is inside of it.
+    pub fn below(&self, ancestor: &Self) -> Option<&str> {
+        self.0.strip_prefix(&ancestor.0)?.strip_prefix('/')
+    }
 }
 
 impl FromStr for MirrorPath {
@@ -56,7 +68,7 @@ impl FromStr for MirrorPath {
 
     /// Parses a path that is already relative to the home directory.
     fn from_str(rel: &str) -> Result<Self, Invalid> {
-        let path = Self::resolve("/", "/", rel)?;
+        let path = Self::new("/", &format!("/{rel}"))?;
         if path.0 == rel {
             Ok(path)
         } else {
@@ -147,34 +159,47 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn resolve(input: &str) -> Option<String> {
-        MirrorPath::resolve("/home/me", "/home/me/repos", input)
-            .ok()
-            .map(|path| path.0)
+    fn relative(dir: &str) -> Option<String> {
+        MirrorPath::new("/home/me", dir).ok().map(|path| path.0)
     }
 
     #[test]
     fn paths_below_home_are_relative_to_it() {
-        assert_eq!(resolve("app").as_deref(), Some("repos/app"));
-        assert_eq!(resolve(".").as_deref(), Some("repos"));
-        assert_eq!(resolve("../docs//x/./").as_deref(), Some("docs/x"));
-        assert_eq!(resolve("/home/me/日本 語/").as_deref(), Some("日本 語"));
+        assert_eq!(relative("/home/me/app").as_deref(), Some("app"));
+        assert_eq!(
+            relative("/home/me/a/../docs//x/./").as_deref(),
+            Some("docs/x")
+        );
+        assert_eq!(relative("/home/me/日本 語/").as_deref(), Some("日本 語"));
+    }
+
+    #[test]
+    fn nesting_follows_directories_not_text() {
+        let path = |path: &str| path.parse::<MirrorPath>().unwrap();
+        assert_eq!(path("a/b/c").below(&path("a")), Some("b/c"));
+        for other in ["a/b/c", "a/b/c/d", "a/b/cc", "a/bb", "b"] {
+            assert_eq!(path("a/b/c").below(&path(other)), None, "{other}");
+        }
+        let ancestors: Vec<_> = path("a/b/c").ancestors().collect();
+        assert_eq!(ancestors, [path("a/b"), path("a")]);
+        assert_eq!(path("a").child("b"), Some(path("a/b")));
+        assert_eq!(path("a").child(".."), None);
     }
 
     #[test]
     fn home_itself_and_paths_outside_it_are_rejected() {
         for input in [
             "",
-            "..",
+            "app",
             "/",
             "/home/me",
             "/home/me/",
             "/home/me/a/..",
-            "../../other",
+            "/home/me/../other",
             "/home/me2/app",
-            "a\nb",
+            "/home/me/a\nb",
         ] {
-            assert_eq!(resolve(input), None, "{input:?}");
+            assert_eq!(relative(input), None, "{input:?}");
         }
     }
 
@@ -200,8 +225,8 @@ mod tests {
 
     proptest! {
         #[test]
-        fn accepted_paths_stay_below_home(input in "/?((\\.|\\.\\.|home|me|a b|é|)/){0,8}(a|\\.\\.)?") {
-            if let Ok(path) = MirrorPath::resolve("/home/me", "/home/me/repos", &input) {
+        fn accepted_paths_stay_below_home(dir in "(/home/me)?/((\\.|\\.\\.|home|me|a b|é|)/){0,8}(a|\\.\\.)?") {
+            if let Ok(path) = MirrorPath::new("/home/me", &dir) {
                 prop_assert!(!path.0.is_empty());
                 prop_assert!(path.0.split('/').all(|part| !matches!(part, "" | "." | "..")));
                 prop_assert_eq!(path.0.parse::<MirrorPath>(), Ok(path));

@@ -12,16 +12,30 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait Syncer {
-    /// Copies the remote directory over the local one once.
-    fn sync(&self, mirror: &Mirror) -> io::Result<()>;
+    /// Copies the remote directory over the local one once, except for the paths in `excluded`.
+    fn sync(&self, mirror: &Mirror, excluded: &[MirrorPath]) -> io::Result<()>;
 }
 
-pub trait MirrorProcesses {
-    /// The exclusive right to write to a path, released when its last owner exits or drops it.
+/// Which process may write where, across all pull-sync processes of this user.
+pub trait Claims {
+    /// The exclusive right to mirror a path, released when its last owner exits or drops it.
     type Claim;
+    /// A running pass, over when it is dropped and its rsync has exited.
+    type Pass;
 
     /// Returns `None` while another process holds the claim.
     fn claim(&self, path: &MirrorPath) -> io::Result<Option<Self::Claim>>;
+    /// The outermost claimed paths inside of `path`.
+    fn claimed_below(&self, path: &MirrorPath) -> io::Result<Vec<MirrorPath>>;
+    /// Waits until no other pass of `path` runs.
+    fn begin_pass(&self, path: &MirrorPath) -> io::Result<Self::Pass>;
+    /// Waits for the pass of `path` that runs now, if any.
+    fn wait_for_pass(&self, path: &MirrorPath) -> io::Result<()>;
+}
+
+pub trait MirrorProcesses {
+    type Claim;
+
     fn list(&self) -> io::Result<Vec<Running>>;
     /// Starts a background process that runs [`run`], outlives this one and owns `claim`.
     fn spawn(&self, mirror: &Mirror, claim: Self::Claim) -> io::Result<u32>;
@@ -48,14 +62,15 @@ pub enum Started {
     Already(Running),
 }
 
-pub fn start(
+pub fn start<C: Claims>(
     syncer: &impl Syncer,
-    processes: &impl MirrorProcesses,
+    claims: &C,
+    processes: &impl MirrorProcesses<Claim = C::Claim>,
     mirror: &Mirror,
 ) -> io::Result<Started> {
     // Before looking for a running mirror: one that starts in between is then either found or
     // still holds the claim.
-    let claim = processes.claim(&mirror.path)?;
+    let claim = claims.claim(&mirror.path)?;
     if let Some(running) = find(processes, &mirror.path)?.into_iter().next() {
         return Ok(Started::Already(running));
     }
@@ -65,13 +80,22 @@ pub fn start(
             mirror.path
         )));
     };
+    // Mirrors around this one exclude it from now on, except for passes that began before.
+    for ancestor in mirror.path.ancestors() {
+        claims.wait_for_pass(&ancestor)?;
+    }
     // First pass in the foreground, so a wrong path or dead connection fails here, not in a log.
-    syncer.sync(mirror)?;
+    pass(syncer, claims, mirror)?;
     processes.spawn(mirror, claim).map(Started::New)
 }
 
-/// Returns whether a mirror of `path` was running. Once it returns, nothing writes to `path`.
-pub fn stop(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<bool> {
+/// Returns whether a mirror of `path` was running. Once it returns, that mirror writes no more,
+/// and a mirror around it includes `path` again.
+pub fn stop(
+    claims: &impl Claims,
+    processes: &impl MirrorProcesses,
+    path: &MirrorPath,
+) -> io::Result<bool> {
     let running = find(processes, path)?;
     for Running { pid, .. } in &running {
         processes.stop(*pid)?;
@@ -80,7 +104,7 @@ pub fn stop(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<b
         return Ok(false);
     }
     let deadline = Instant::now() + STOP_TIMEOUT;
-    while processes.claim(path)?.is_none() {
+    while claims.claim(path)?.is_none() {
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!("still stopping: {path}")));
         }
@@ -91,7 +115,13 @@ pub fn stop(processes: &impl MirrorProcesses, path: &MirrorPath) -> io::Result<b
 
 /// Syncs until the process is stopped, or replaced by a newer version of itself. Failures are
 /// temporary: a later pass retries.
-pub fn run(syncer: &impl Syncer, updater: &impl Updater, current: Version, mirror: &Mirror) -> ! {
+pub fn run(
+    syncer: &impl Syncer,
+    claims: &impl Claims,
+    updater: &impl Updater,
+    current: Version,
+    mirror: &Mirror,
+) -> ! {
     let mut updated: Option<Instant> = None;
     loop {
         thread::sleep(INTERVAL);
@@ -102,10 +132,16 @@ pub fn run(syncer: &impl Syncer, updater: &impl Updater, current: Version, mirro
             }
             updated = Some(Instant::now());
         }
-        if let Err(error) = syncer.sync(mirror) {
+        if let Err(error) = pass(syncer, claims, mirror) {
             eprintln!("{}: {error}", mirror.path);
         }
     }
+}
+
+fn pass(syncer: &impl Syncer, claims: &impl Claims, mirror: &Mirror) -> io::Result<()> {
+    // Begun before looking: a path claimed after the look then waits for this pass.
+    let _pass = claims.begin_pass(&mirror.path)?;
+    syncer.sync(mirror, &claims.claimed_below(&mirror.path)?)
 }
 
 fn update(updater: &impl Updater, current: Version) -> io::Result<()> {
@@ -133,10 +169,14 @@ mod tests {
         reachable: bool,
         claimed: bool,
         running: RefCell<Vec<Running>>,
+        log: RefCell<Vec<String>>,
     }
 
     impl Syncer for Fake {
-        fn sync(&self, _: &Mirror) -> io::Result<()> {
+        fn sync(&self, mirror: &Mirror, excluded: &[MirrorPath]) -> io::Result<()> {
+            let excluded: Vec<_> = excluded.iter().map(MirrorPath::as_str).collect();
+            let line = format!("sync {} without {excluded:?}", mirror.path);
+            self.log.borrow_mut().push(line);
             if self.reachable {
                 Ok(())
             } else {
@@ -145,12 +185,30 @@ mod tests {
         }
     }
 
-    impl MirrorProcesses for Fake {
+    impl Claims for Fake {
         type Claim = ();
+        type Pass = ();
 
-        fn claim(&self, _: &MirrorPath) -> io::Result<Option<()>> {
+        fn claim(&self, path: &MirrorPath) -> io::Result<Option<()>> {
+            self.log.borrow_mut().push(format!("claim {path}"));
             Ok((!self.claimed).then_some(()))
         }
+        fn claimed_below(&self, path: &MirrorPath) -> io::Result<Vec<MirrorPath>> {
+            self.log.borrow_mut().push(format!("look below {path}"));
+            Ok(path.child("nested").into_iter().collect())
+        }
+        fn begin_pass(&self, path: &MirrorPath) -> io::Result<()> {
+            self.log.borrow_mut().push(format!("begin {path}"));
+            Ok(())
+        }
+        fn wait_for_pass(&self, path: &MirrorPath) -> io::Result<()> {
+            self.log.borrow_mut().push(format!("wait {path}"));
+            Ok(())
+        }
+    }
+
+    impl MirrorProcesses for Fake {
+        type Claim = ();
         fn list(&self) -> io::Result<Vec<Running>> {
             Ok(self.running.borrow().clone())
         }
@@ -205,6 +263,7 @@ mod tests {
             reachable,
             claimed: false,
             running: RefCell::default(),
+            log: RefCell::default(),
         }
     }
 
@@ -218,13 +277,16 @@ mod tests {
     #[test]
     fn a_path_is_mirrored_by_one_process() {
         let fake = fake(true);
-        assert_eq!(start(&fake, &fake, &mirror("a")).unwrap(), Started::New(1));
+        assert_eq!(
+            start(&fake, &fake, &fake, &mirror("a")).unwrap(),
+            Started::New(1)
+        );
         assert!(matches!(
-            start(&fake, &fake, &mirror("a")).unwrap(),
+            start(&fake, &fake, &fake, &mirror("a")).unwrap(),
             Started::Already(Running { pid: 1, .. })
         ));
         assert_eq!(
-            start(&fake, &fake, &mirror("a/b")).unwrap(),
+            start(&fake, &fake, &fake, &mirror("a/b")).unwrap(),
             Started::New(2)
         );
     }
@@ -232,29 +294,48 @@ mod tests {
     #[test]
     fn nothing_is_left_running_when_the_first_pass_fails() {
         let fake = fake(false);
-        assert!(start(&fake, &fake, &mirror("a")).is_err());
+        assert!(start(&fake, &fake, &fake, &mirror("a")).is_err());
         assert!(fake.running.borrow().is_empty());
+    }
+
+    /// The order is what keeps a nested mirror and the one around it from writing to the same
+    /// place; any other leaves a gap.
+    #[test]
+    fn a_nested_start_claims_then_waits_and_a_pass_begins_then_looks() {
+        let fake = fake(true);
+        start(&fake, &fake, &fake, &mirror("a/b/c")).unwrap();
+        assert_eq!(
+            *fake.log.borrow(),
+            [
+                "claim ~/a/b/c",
+                "wait ~/a/b",
+                "wait ~/a",
+                "begin ~/a/b/c",
+                "look below ~/a/b/c",
+                "sync ~/a/b/c without [\"a/b/c/nested\"]",
+            ]
+        );
     }
 
     #[test]
     fn nothing_is_written_while_another_process_holds_the_path() {
-        // Unreachable, so a sync attempt would show as its error.
         let fake = Fake {
             claimed: true,
-            ..fake(false)
+            ..fake(true)
         };
-        let error = start(&fake, &fake, &mirror("a")).unwrap_err();
+        let error = start(&fake, &fake, &fake, &mirror("a")).unwrap_err();
         assert!(error.to_string().starts_with("another pull-sync"));
+        assert_eq!(*fake.log.borrow(), ["claim ~/a"]);
         assert!(fake.running.borrow().is_empty());
     }
 
     #[test]
     fn stop_ends_only_the_given_path() {
         let fake = fake(true);
-        start(&fake, &fake, &mirror("a")).unwrap();
-        start(&fake, &fake, &mirror("b")).unwrap();
-        assert!(stop(&fake, &mirror("a").path).unwrap());
-        assert!(!stop(&fake, &mirror("a").path).unwrap());
+        start(&fake, &fake, &fake, &mirror("a")).unwrap();
+        start(&fake, &fake, &fake, &mirror("b")).unwrap();
+        assert!(stop(&fake, &fake, &mirror("a").path).unwrap());
+        assert!(!stop(&fake, &fake, &mirror("a").path).unwrap());
         assert_eq!(fake.running.borrow()[0].mirror, mirror("b"));
     }
 }

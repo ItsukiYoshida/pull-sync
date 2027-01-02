@@ -1,12 +1,21 @@
-use std::{env, error::Error, fs, process::ExitCode};
+use std::{
+    env,
+    error::Error,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    CommandFactory, Parser, Subcommand, builder::NonEmptyStringValueParser, error::ErrorKind,
+};
 use pull_sync_application::{self as application, MirrorProcesses, Started, Updater};
 use pull_sync_domain::{Mirror, MirrorPath, Remote};
-use pull_sync_infrastructure::{GitHubUpdater, LOOP_COMMAND, OsProcesses, Rsync};
+use pull_sync_infrastructure::{
+    FlockClaims, GitHubUpdater, LOOP_COMMAND, OsProcesses, Rsync, resolve,
+};
 
 const LOG: &str = ".local/state/pull-sync/pull-sync.log";
-const CLAIMS: &str = ".local/state/pull-sync/claims";
+const LOCKS: &str = ".local/state/pull-sync";
 const CONFIG: &str = ".config/pull-sync/config.toml";
 
 /// Mirror a directory below ~ from a remote machine every 5 seconds.
@@ -14,10 +23,14 @@ const CONFIG: &str = ".config/pull-sync/config.toml";
 /// Pulls ~/PATH on the remote into ~/PATH here with rsync over SSH, in the background. Remote
 /// changes overwrite local ones; local files missing on the remote are kept, and node_modules is
 /// skipped. Without PATH, lists the running mirrors.
+///
+/// Symlinks in PATH are resolved first. While a directory inside of PATH has a mirror of its own,
+/// the mirror of PATH leaves it out.
 #[derive(Parser)]
 #[command(version, after_help = EXAMPLES)]
 struct Cli {
     /// Directory to mirror; must be below ~
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
     path: Option<String>,
 
     /// Stop mirroring PATH
@@ -64,18 +77,25 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let home = env::var("HOME").map_err(|error| format!("HOME: {error}"))?;
-    let syncer = Rsync {
-        home: home.clone().into(),
+    let home = resolve(Path::new("/"), &home)?;
+    let syncer = Rsync { home: home.clone() };
+    let claims = FlockClaims {
+        root: home.join(LOCKS),
     };
     let updater = GitHubUpdater::new(syncer.home.join(CONFIG))?;
     if let Some(Internal::Loop { remote, path }) = cli.command {
         let current = env!("CARGO_PKG_VERSION").parse()?;
-        application::run(&syncer, &updater, current, &Mirror { remote, path });
+        application::run(
+            &syncer,
+            &claims,
+            &updater,
+            current,
+            &Mirror { remote, path },
+        );
     }
     let processes = OsProcesses {
-        home: home.clone().into(),
-        log: syncer.home.join(LOG),
-        claims: syncer.home.join(CLAIMS),
+        home: home.clone(),
+        log: home.join(LOG),
     };
 
     let Some(path) = cli.path else {
@@ -85,10 +105,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
         }
         return Ok(ExitCode::SUCCESS);
     };
-    let path = MirrorPath::resolve(&home, &cwd()?, &path).unwrap_or_else(|error| usage(error));
+    let dir = resolve(&env::current_dir()?, &path)?;
+    let path = MirrorPath::new(&utf8(home)?, &utf8(dir)?).unwrap_or_else(|error| usage(error));
 
     if cli.stop {
-        if !application::stop(&processes, &path)? {
+        if !application::stop(&claims, &processes, &path)? {
             return Err(format!("not running: {path}").into());
         }
         println!("stopped: {path}");
@@ -103,7 +124,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     // A mistake in the config should fail here, not in a log.
     updater.enabled()?;
     let mirror = Mirror { remote, path };
-    match application::start(&syncer, &processes, &mirror)? {
+    match application::start(&syncer, &claims, &processes, &mirror)? {
         Started::New(pid) => println!("started: {} (PID {pid}, log ~/{LOG})", mirror.path),
         Started::Already(running) => println!(
             "already running: {} from {} (PID {})",
@@ -119,18 +140,8 @@ fn usage(message: impl std::fmt::Display) -> ! {
         .exit()
 }
 
-/// The working directory as the shell shows it: current_dir() resolves symlinks, which would put
-/// a directory reached through a link in ~ outside of ~.
-fn cwd() -> Result<String, Box<dyn Error>> {
-    let physical = env::current_dir()?;
-    if let Ok(logical) = env::var("PWD")
-        && logical.starts_with('/')
-        && fs::canonicalize(&logical).is_ok_and(|dir| dir == physical)
-    {
-        return Ok(logical);
-    }
-    physical
-        .into_os_string()
+fn utf8(path: PathBuf) -> Result<String, Box<dyn Error>> {
+    path.into_os_string()
         .into_string()
-        .map_err(|dir| format!("not UTF-8: {}", dir.display()).into())
+        .map_err(|path| format!("not UTF-8: {}", path.display()).into())
 }

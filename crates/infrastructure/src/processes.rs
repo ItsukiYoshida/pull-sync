@@ -8,11 +8,8 @@ use std::{
 };
 
 use pull_sync_application::{MirrorProcesses, Running};
-use pull_sync_domain::{Mirror, MirrorPath};
-use rustix::{
-    fs::{FlockOperation, flock},
-    process::{Pid, Signal, geteuid, kill_process_group},
-};
+use pull_sync_domain::Mirror;
+use rustix::process::{Pid, Signal, geteuid, kill_process_group};
 
 /// Hidden subcommand, followed by the remote and the path, that a background process runs.
 /// An update restarts a mirror with the arguments of the old version, so they must stay valid.
@@ -24,25 +21,11 @@ pub(crate) const NAME: &str = "pull-sync";
 pub struct OsProcesses {
     pub home: PathBuf,
     pub log: PathBuf,
-    pub claims: PathBuf,
 }
 
 impl MirrorProcesses for OsProcesses {
     type Claim = File;
 
-    fn claim(&self, path: &MirrorPath) -> io::Result<Option<File>> {
-        // Directories rather than lock files: they nest like the paths, so no two paths share
-        // one, except those that differ only in case where the file system ignores it.
-        // ponytail: NFS may refuse to lock a directory; use escaped file names if that matters.
-        let dir = self.claims.join(path.as_str());
-        fs::create_dir_all(&dir)?;
-        let claim = File::open(&dir)?;
-        match flock(&claim, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(claim)),
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-            Err(error) => Err(io::Error::other(format!("{}: {error}", dir.display()))),
-        }
-    }
     fn list(&self) -> io::Result<Vec<Running>> {
         let output = Command::new("ps")
             .args(["-u", &geteuid().as_raw().to_string()])
